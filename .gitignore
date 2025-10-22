@@ -1,0 +1,5 @@
+# Ignore credentials and node modules
+creds.json
+sesi/
+node_modules/
+package-lock.json
