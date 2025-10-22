@@ -10,7 +10,10 @@
   "author": "Wilykun",
   "license": "MIT",
   "dependencies": {
-    "@whiskeysockets/baileys": "npm:@kangfarrel/felzar-baileys@latest",
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "npm:@whiskeysockets/baileys@latest",
+    "chalk": "^4.1.2",
+    "pino": "^10.1.0",
     "qrcode-terminal": "^0.12.0"
   }
 }

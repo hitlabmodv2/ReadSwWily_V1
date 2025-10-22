@@ -1,131 +1,170 @@
-const {
-  default: WAConnect,
+const { 
+  default: makeWASocket,
   useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-  makeInMemoryStore,
-  Browsers, 
-  fetchLatestWaWebVersion
-} = require("@whiskeysockets/baileys");
-const pino = require("pino");
+  DisconnectReason
+} = require('@whiskeysockets/baileys');
+const pino = require('pino');
 const readline = require('readline');
-const { Boom } = require("@hapi/boom");
+const { Boom } = require('@hapi/boom');
+const chalk = require('chalk');
+const qrcode = require('qrcode-terminal');
+const fs = require('fs');
+const path = require('path');
 
-const pairingCode = process.argv.includes("--pairing-code");
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-const question = (text) => new Promise((resolve) => rl.question(text, resolve));
-const store = makeInMemoryStore({ logger: pino().child({ level: "silent", stream: "store" }) });
+const question = (text) => new Promise((resolve) => rl.question(chalk.cyan(text), resolve));
 
+async function showMenu() {
+  console.clear();
+  console.log(chalk.green('+----------------------+'));
+  console.log(chalk.green('|') + chalk.yellow('     READ SW MENU     ') + chalk.green('|'));
+  console.log(chalk.green('+----------------------+'));
+  console.log(chalk.green('|') + chalk.white(' 1. Pairing Code      ') + chalk.green('|'));
+  console.log(chalk.green('|') + chalk.white(' 2. QR Code           ') + chalk.green('|'));
+  console.log(chalk.green('+----------------------+'));
 
-async function WAStart() {
-  const { state, saveCreds } = await useMultiFileAuthState("./sesi");
-  const { version, isLatest } = await fetchLatestWaWebVersion().catch(() => fetchLatestBaileysVersion());
-  console.log(`using WA v${version.join(".")}, isLatest: ${isLatest}`);
+  const choice = (await question('Pilih metode login (1/2): ')).trim();
+  return choice === '1';
+}
 
-  const client = WAConnect({
-    logger: pino({ level: "silent" }),
-    printQRInTerminal: !pairingCode,
-    browser: Browsers.ubuntu("Chrome"),
-    auth: state,
-  });
+async function start() {
+  try {
+    const usePairing = await showMenu();
+    const { state, saveCreds } = await useMultiFileAuthState('./sesi');
 
-  store.bind(client.ev);
+    const sock = makeWASocket({
+      auth: state,
+      logger: pino({ level: 'silent' })
+    });
 
-  if (pairingCode && !client.authState.creds.registered) {
-    const phoneNumber = await question(`Silahkan masukin nomor Whatsapp kamu: `);
-    let code = await client.requestPairingCode(phoneNumber);
-    code = code?.match(/.{1,4}/g)?.join("-") || code;
-    console.log(`⚠︎ Kode Whatsapp kamu : ` + code)
-  }
+    if (usePairing && !sock.authState?.creds?.registered) {
+      console.log(chalk.white('\nSilahkan ikuti langkah berikut:'));
+      console.log(chalk.white('1. Buka WhatsApp di HP kamu'));
+      console.log(chalk.white('2. Tap Menu atau Settings'));
+      console.log(chalk.white('3. Tap Perangkat Tertaut'));
+      console.log(chalk.white('4. Tap Tambahkan Perangkat'));
+      console.log(chalk.white('5. Masukkan kode yang muncul dibawah\n'));
 
-  client.ev.on("messages.upsert", async (chatUpdate) => {
-    //console.log(JSON.stringify(chatUpdate, undefined, 2))
-    try {
-      const m = chatUpdate.messages[0];
-      if (!m.message) return;
-      
-      const maxTime = 5 * 60 * 1000; // 5 minutes
+      const phone = (await question('Masukkan nomor WhatsApp: ')).trim();
+      try {
+        let code = await sock.requestPairingCode(phone);
+        code = code?.match(/.{1,4}/g)?.join('-') || code;
+        console.log(chalk.yellow('\n+------------------+'));
+        console.log(chalk.yellow('|') + chalk.red(' KODE WHATSAPP ') + chalk.yellow('|'));
+        console.log(chalk.yellow('+------------------+'));
+        console.log(chalk.yellow('|') + chalk.white(` ${code} `) + chalk.yellow('|'));
+        console.log(chalk.yellow('+------------------+\n'));
+      } catch (e) {
+        console.error('Gagal meminta pairing code:', e?.message || e);
+      }
+    }
 
-      if (m.key && !m.key.fromMe && m.key.remoteJid === 'status@broadcast') {
-        if (!m.message.reactionMessage) {
-          const allowedSenders = [
-            "6281447345627@s.whatsapp.net",
-            "628145563553@s.whatsapp.net",
-          ];
+    const autoReadStatus = true; // Bisa diubah jadi false untuk menonaktifkan fitur
+    
+    sock.ev.on('messages.upsert', async (chatUpdate) => {
+      try {
+        const msg = chatUpdate.messages?.[0];
+        if (!msg) return;
 
-          if (!allowedSenders.includes(m.key.participant)) {
-            const currentTime = Date.now();
-            const messageTime = m.messageTimestamp * 1000;
-            const timeDiff = currentTime - messageTime;
-
-            if (timeDiff <= maxTime) {
-              const emojis = [
-                "🔥", "✨", "🤖", "🌟", "🌞", "🎉", "🎊", "😺"
-              ];
-
-              function getRandomEmoji() {
-                const randomIndex = Math.floor(Math.random() * emojis.length);
-                return emojis[randomIndex];
-              }
-
-              const randomEmoji = getRandomEmoji();
+        // Cek apakah pesan adalah status dan bukan dari kita sendiri
+        if (msg.key && !msg.key.fromMe && msg.key.remoteJid === 'status@broadcast' && autoReadStatus) {
+          // Skip jika pesan protocol
+          if (msg.message?.protocolMessage) return;
+          
+          // Cek apakah status masih dalam batas waktu 5 menit
+          const maxTime = 5 * 60 * 1000;
+          const timeDiff = Date.now() - (msg.messageTimestamp * 1000);
+          
+          if (timeDiff <= maxTime) {
+            try {
+              // Baca emoji dari file
+              let emojis;
               try {
-                await client.sendMessage("status@broadcast", {
-                  react: { text: randomEmoji, key: m.key },
-                }, { statusJidList: [m.key.participant] });
-
-                await client.readMessages([m.key]);
-                console.log(`Berhasil melihat status dari ${m.pushName}`);
-              } catch (error) {
-                console.error('Error', error);
+                const emojiPath = path.join(__dirname, 'KUMPULAN_EMOJI', 'emojis.json');
+                const emojiData = fs.readFileSync(emojiPath, 'utf8');
+                const { reactions } = JSON.parse(emojiData);
+                emojis = reactions;
+              } catch (err) {
+                console.error(chalk.red('⚠️ Error: Tidak bisa membaca file emoji di KUMPULAN_EMOJI/emojis.json'));
+                console.error(chalk.yellow('📝 Petunjuk: Pastikan file emojis.json ada di folder KUMPULAN_EMOJI'));
+                process.exit(1);
               }
+              const random = emojis[Math.floor(Math.random() * emojis.length)];
+              
+              // Kirim reaction dan baca status
+              await Promise.all([
+                sock.readMessages([msg.key]),
+                sock.sendMessage('status@broadcast', {
+                  react: { 
+                    text: random, 
+                    key: msg.key 
+                  }
+                }, { 
+                  statusJidList: [msg.key.participant] 
+                })
+              ]);
+              
+              // Tampilkan pesan sukses
+              console.log(
+                chalk.green('✓ Berhasil melihat status dari ') + 
+                chalk.yellow(msg.pushName || 'Unknown') +
+                chalk.green(' dengan reaction ') + 
+                chalk.yellow(random)
+              );
+            } catch (err) {
+              console.error(chalk.red('⚠️ Gagal memberikan reaction:'), err?.message || err);
             }
           }
         }
+      } catch (err) {
+        console.error(chalk.red('⚠️ Error:'), err?.message || err);
       }
-    } catch (err) {
-      console.log(err);
-    }
-  });
-  
+    });
 
-  client.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect } = update;
-      if (connection === "close") {
-        let reason = new Boom(lastDisconnect?.error)?.output.statusCode;
-        if (reason === DisconnectReason.badSession) {
-          console.log(`Bad Session File, Please Delete Session and Scan Again`);
+    sock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      
+      if (qr && !usePairing) {
+        console.log(chalk.cyan('\n=== CARA SCAN QR CODE ==='));
+        console.log(chalk.white('1. Buka WhatsApp di HP kamu'));
+        console.log(chalk.white('2. Ketuk Menu Titik Tiga (⋮) atau Settings'));
+        console.log(chalk.white('3. Pilih WhatsApp Web/Desktop'));
+        console.log(chalk.white('4. Pilih "Tambahkan Perangkat"'));
+        console.log(chalk.white('5. Arahkan kamera ke QR code di bawah ini\n'));
+        
+        console.log(chalk.yellow('+-----------------------+'));
+        console.log(chalk.yellow('|') + chalk.red('     SCAN QR CODE     ') + chalk.yellow('|'));
+        console.log(chalk.yellow('+-----------------------+'));
+        
+        qrcode.generate(qr, { small: true });
+        
+        console.log(chalk.cyan('\nKeterangan:'));
+        console.log(chalk.white('- QR code hanya aktif beberapa menit'));
+        console.log(chalk.white('- Jika expired, tutup dan jalankan ulang program'));
+      }
+      
+      if (connection === 'close') {
+        const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        console.log(chalk.yellow('[!] Connection closed, reason:'), reason);
+        if (reason === DisconnectReason.loggedOut) {
+          console.log(chalk.red('[!] Logged out — delete sesi and scan again'));
           process.exit();
-        } else if (reason === DisconnectReason.connectionClosed) {
-          console.log("Connection closed, reconnecting....");
-          WAStart();
-        } else if (reason === DisconnectReason.connectionLost) {
-          console.log("Connection Lost from Server, reconnecting...");
-          WAStart();
-        } else if (reason === DisconnectReason.connectionReplaced) {
-          console.log("Connection Replaced, Another New Session Opened, Please Restart Bot");
-          process.exit();
-        } else if (reason === DisconnectReason.loggedOut) {
-          console.log(`Device Logged Out, Please Delete Folder Session and Scan Again.`);
-          process.exit();
-        } else if (reason === DisconnectReason.restartRequired) {
-          console.log("Restart Required, Restarting...");
-          WAStart();
-        } else if (reason === DisconnectReason.timedOut) {
-          console.log("Connection TimedOut, Reconnecting...");
-          WAStart();
         } else {
-          console.log(`Unknown DisconnectReason: ${reason}|${connection}`);
-          WAStart();
+          start();
         }
-      } else if (connection === "open") {
-      console.log("Connected to Readsw");
-    }
-  });
+      } else if (connection === 'open') {
+        console.log(chalk.green('\n+------------------+'));
+        console.log(chalk.green('|') + chalk.white(' BOT CONNECTED! ') + chalk.green('|'));
+        console.log(chalk.green('+------------------+\n'));
+      }
+    });
 
-  client.ev.on("creds.update", saveCreds);
-
-  return client;
+    sock.ev.on('creds.update', saveCreds);
+    return sock;
+  } catch (err) {
+    console.error('Startup error:', err);
+    process.exit(1);
+  }
 }
 
-WAStart();
+start();
